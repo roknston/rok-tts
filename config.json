@@ -1,0 +1,5 @@
+{
+    "voice": "en_US-ryan-high",
+    "cuda": true,
+    "hide_on_enter": true
+}
