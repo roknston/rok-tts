@@ -1,12 +1,10 @@
 [project]
 name = "rok-tts"
 version = "0.1.0"
-description = "Simple text-to-speech app using piper"
+description = "Simple GTK text-to-speech application"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
-    "onnxruntime-gpu[cuda,cudnn]>=1.29.0",
-    "piper-tts[http]>=1.7.0",
     "pygobject>=3.56.3",
 ]
 

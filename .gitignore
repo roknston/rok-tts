@@ -218,5 +218,6 @@ __marimo__/
 .streamlit/secrets.toml
 
 
-*.onnx
-*.onnx.json
+/engines/**/voices
+/engines/**/models
+/engines/**/config

@@ -1,0 +1,9 @@
+[project]
+name = "rok-tts-kokoro"
+version = "0.1.0"
+description = "Kokoro TTS worker for Rok TTS"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "kokoro-onnx>=0.6.1",
+    "onnxruntime-gpu[cuda,cudnn]>=1.29.0",
+]

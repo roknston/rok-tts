@@ -1,5 +1,18 @@
 {
-    "voice": "en_US-ryan-high",
-    "cuda": true,
-    "hide_on_enter": true
+    "engine": "kokoro",
+    "hide_on_enter": false,
+    "engines": {
+        "piper": {
+            "cuda": false,
+            "voice": "en_US-joe-medium"
+        },
+        "kokoro": {
+            "cuda": true,
+            "voice": "af_nicole"
+        },
+        "chatterbox": {
+            "cuda": true,
+            "voice": "31_Martin_Clifton"
+        }
+    }
 }

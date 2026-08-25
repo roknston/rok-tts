@@ -4,7 +4,6 @@ import ctypes
 import threading
 from pathlib import Path
 
-# gtk4-layer-shell must be loaded before GTK/PyGObject.
 ctypes.CDLL("libgtk4-layer-shell.so")
 
 import gi
@@ -16,14 +15,14 @@ from gi.repository import Gio, GLib, Gtk
 
 from .audio import PipeWirePlayer
 from .config import Config
-from .piper import PiperEngine, VoiceModel
+from .engine import Engine, EngineManager, Voice
 from .window import TTSWindow
 
 
 APP_ID = "com.roktts.RokTTS"
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-VOICES_DIR = PROJECT_ROOT / "voices"
+ENGINES_DIR = PROJECT_ROOT / "engines"
 
 
 class RokTTSApplication(Gtk.Application):
@@ -35,135 +34,307 @@ class RokTTSApplication(Gtk.Application):
 
         self.config = Config.load()
 
-        self.piper: PiperEngine | None = None
         self.player: PipeWirePlayer | None = None
+        self.engine_manager: EngineManager | None = None
 
         self.window: TTSWindow | None = None
-        self.voices: list[VoiceModel] = []
 
+        self.engines: list[Engine] = []
+
+        self.current_engine: Engine | None = None
+        self.current_voice: Voice | None = None
+
+        self.loading = False
         self.busy = False
-        self.loading_voice = False
         self.shutting_down = False
 
     # ------------------------------------------------------------------
-    # Application lifecycle
+    # Lifecycle
     # ------------------------------------------------------------------
 
     def do_activate(self) -> None:
         if self.shutting_down:
             return
 
-        if self.piper is None:
+        if self.engine_manager is None:
             try:
                 self._initialize_backend()
-
             except Exception as exc:
-                self._show_startup_error(
-                    str(exc)
+                self.show_error(
+                    "Could not start Rok TTS",
+                    str(exc),
                 )
                 return
 
         if self.window is None:
-            self.voices = self.piper.discover_voices()
-
-            if not self.voices:
+            if not self.engines:
                 self.show_error(
-                    "No voices found",
-                    f"No Piper voice models were found in:\n"
-                    f"{VOICES_DIR}",
+                    "No TTS engines found",
+                    f"No engines were found in:\n"
+                    f"{ENGINES_DIR}",
                 )
                 return
 
-            selected_voice = (
-                self._get_saved_voice()
+            self.current_engine = self._saved_engine()
+
+            if self.current_engine is None:
+                return
+
+            self.current_voice = self._saved_voice(
+                self.current_engine
             )
 
             self.window = TTSWindow(
                 application=self,
                 config=self.config,
-                voices=self.voices,
-                selected_voice=selected_voice,
+                engines=self.engines,
+                selected_engine=self.current_engine,
+                voices=list(
+                    self.current_engine.voices
+                ),
+                selected_voice=self.current_voice,
                 on_quit=self.quit_application,
                 on_speak=self.speak,
+                on_engine_changed=self.engine_changed,
                 on_voice_changed=self.voice_changed,
-            )
-
-            # Load the initial voice.
-            assert selected_voice is not None
-
-            self._load_voice(
-                selected_voice
             )
 
             self.window.show()
 
+            if self.current_voice is not None:
+                self.loading = True
+
+                self.window.set_controls_busy(
+                    True
+                )
+
+                self._start_engine(
+                    self.current_engine,
+                    self.current_voice,
+                )
+
             return
 
-        # Existing application:
-        #
-        # hidden  -> show
-        # visible -> hide
         if self.window.visible:
             self.window.hide()
         else:
             self.window.show()
 
     def _initialize_backend(self) -> None:
-        self.piper = PiperEngine(
-            VOICES_DIR,
-            use_cuda=self.config.cuda,
+        self.player = PipeWirePlayer()
+
+        self.engine_manager = EngineManager(
+            engines_dir=ENGINES_DIR,
+            player=self.player,
+            on_speak_finished=self._speak_finished,
+            on_error=self._engine_error,
         )
 
-        self.player = PipeWirePlayer()
+        self.engines = self.engine_manager.discover()
 
     def do_shutdown(self) -> None:
         self.shutting_down = True
 
+        if self.engine_manager is not None:
+            self.engine_manager.stop()
+
         if self.player is not None:
             self.player.close()
-
-        if self.piper is not None:
-            self.piper.unload()
 
         Gtk.Application.do_shutdown(self)
 
     # ------------------------------------------------------------------
-    # Voice selection/loading
+    # Selection
     # ------------------------------------------------------------------
 
-    def _get_saved_voice(
+    def _saved_engine(
         self,
-    ) -> VoiceModel | None:
-        if not self.voices:
-            return None
+    ) -> Engine | None:
+        if self.config.engine is not None:
+            for engine in self.engines:
+                if engine.id == self.config.engine:
+                    return engine
 
-        if self.config.voice is not None:
-            for voice in self.voices:
-                if voice.name == self.config.voice:
+        return self.engines[0] if self.engines else None
+
+    def _saved_voice(
+        self,
+        engine: Engine,
+    ) -> Voice | None:
+        saved_voice = self.config.get_engine_voice(
+            engine.id
+        )
+
+        if saved_voice is not None:
+            for voice in engine.voices:
+                if voice.id == saved_voice:
                     return voice
 
-        return self.voices[0]
+        return (
+            engine.voices[0]
+            if engine.voices
+            else None
+        )
+
+    # ------------------------------------------------------------------
+    # Engine
+    # ------------------------------------------------------------------
+
+    def engine_changed(
+        self,
+        engine: Engine,
+    ) -> None:
+        if (
+            self.shutting_down
+            or self.busy
+            or self.loading
+        ):
+            return
+
+        self.current_engine = engine
+        self.current_voice = self._saved_voice(
+            engine
+        )
+
+        self.config.set_engine(
+            engine.id
+        )
+
+        if self.engine_manager is not None:
+            self.engine_manager.stop()
+
+        if self.window is not None:
+            self.window.set_voices(
+                list(engine.voices),
+                self.current_voice,
+            )
+
+        if self.current_voice is None:
+            return
+
+        self.loading = True
+
+        if self.window is not None:
+            self.window.set_controls_busy(
+                True
+            )
+
+        self._start_engine(
+            engine,
+            self.current_voice,
+        )
+
+    def _start_engine(
+        self,
+        engine: Engine,
+        voice: Voice,
+    ) -> None:
+        cuda = self.config.get_engine_cuda(
+            engine.id
+        )
+
+        threading.Thread(
+            target=self._start_engine_worker,
+            args=(
+                engine,
+                voice,
+                cuda,
+            ),
+            daemon=True,
+        ).start()
+
+    def _start_engine_worker(
+        self,
+        engine: Engine,
+        voice: Voice,
+        cuda: bool,
+    ) -> None:
+        manager = self.engine_manager
+
+        if manager is None:
+            return
+
+        try:
+            manager.start(
+                engine,
+                cuda,
+            )
+
+            manager.load_voice(
+                voice
+            )
+
+        except Exception as exc:
+            GLib.idle_add(
+                self._engine_start_failed,
+                str(exc),
+            )
+            return
+
+        GLib.idle_add(
+            self._engine_started
+        )
+
+    def _engine_started(
+        self,
+    ) -> bool:
+        self.loading = False
+
+        if self.window is not None:
+            self.window.set_controls_busy(
+                False
+            )
+
+        return GLib.SOURCE_REMOVE
+
+    def _engine_start_failed(
+        self,
+        error: str,
+    ) -> bool:
+        self.loading = False
+
+        if self.engine_manager is not None:
+            self.engine_manager.stop()
+
+        if self.window is not None:
+            self.window.set_controls_busy(
+                False
+            )
+
+        self.show_error(
+            "TTS engine error",
+            error,
+        )
+
+        return GLib.SOURCE_REMOVE
+
+    # ------------------------------------------------------------------
+    # Voice
+    # ------------------------------------------------------------------
 
     def voice_changed(
         self,
-        voice: VoiceModel,
+        voice: Voice,
     ) -> None:
-        self.config.set_voice(
-            voice.name
-        )
-
-        self._load_voice(
-            voice
-        )
-
-    def _load_voice(
-        self,
-        voice: VoiceModel,
-    ) -> None:
-        if self.piper is None:
+        if self.busy or self.loading:
             return
 
-        self.loading_voice = True
+        if self.current_engine is None:
+            return
+
+        self.current_voice = voice
+
+        self.config.set_engine_voice(
+            self.current_engine.id,
+            voice.id,
+        )
+
+        self.loading = True
+
+        if self.window is not None:
+            self.window.set_controls_busy(
+                True
+            )
 
         threading.Thread(
             target=self._load_voice_worker,
@@ -173,57 +344,59 @@ class RokTTSApplication(Gtk.Application):
 
     def _load_voice_worker(
         self,
-        voice: VoiceModel,
+        voice: Voice,
     ) -> None:
-        assert self.piper is not None
+        manager = self.engine_manager
+
+        if manager is None:
+            GLib.idle_add(
+                self._voice_load_failed,
+                "TTS engine manager is not available.",
+            )
+            return
 
         try:
-            self.piper.load(
+            manager.load_voice(
                 voice
             )
-
         except Exception as exc:
             GLib.idle_add(
                 self._voice_load_failed,
-                voice,
                 str(exc),
             )
             return
 
         GLib.idle_add(
-            self._voice_loaded,
-            voice,
+            self._voice_loaded
         )
 
     def _voice_loaded(
         self,
-        voice: VoiceModel,
     ) -> bool:
-        self.loading_voice = False
+        self.loading = False
+
+        if self.window is not None:
+            self.window.set_controls_busy(
+                False
+            )
 
         return GLib.SOURCE_REMOVE
 
     def _voice_load_failed(
         self,
-        voice: VoiceModel,
         error: str,
     ) -> bool:
-        self.loading_voice = False
+        self.loading = False
 
-        if self.config.cuda:
-            self.show_error(
-                "CUDA is not available",
-                "CUDA is enabled in config.json, "
-                "but Piper could not initialize CUDA.\n\n"
-                'Set "cuda": false in config.json '
-                "to use CPU synthesis.\n\n"
-                f"Details:\n{error}",
+        if self.window is not None:
+            self.window.set_controls_busy(
+                False
             )
-        else:
-            self.show_error(
-                "Voice loading failed",
-                error,
-            )
+
+        self.show_error(
+            "Voice loading failed",
+            error,
+        )
 
         return GLib.SOURCE_REMOVE
 
@@ -234,123 +407,93 @@ class RokTTSApplication(Gtk.Application):
     def speak(
         self,
         text: str,
-        voice: VoiceModel,
+        voice: Voice,
     ) -> bool:
-        if self.busy:
-            return False
-
-        if self.loading_voice:
-            return False
-
-        if self.piper is None:
-            return False
-
-        if self.player is None:
-            return False
-
-        if not self.piper.is_loaded(
-            voice.name
+        if (
+            self.busy
+            or self.loading
+            or self.current_voice is None
         ):
+            return False
+
+        if voice.id != self.current_voice.id:
+            return False
+
+        if self.engine_manager is None:
+            return False
+
+        try:
+            accepted = (
+                self.engine_manager.speak(
+                    text
+                )
+            )
+        except Exception as exc:
+            self._engine_error(
+                str(exc)
+            )
+            return False
+
+        if not accepted:
             return False
 
         self.busy = True
 
-        threading.Thread(
-            target=self._speak_worker,
-            args=(text, voice),
-            daemon=True,
-        ).start()
+        if self.window is not None:
+            self.window.set_controls_busy(
+                True
+            )
 
         return True
 
-    def _speak_worker(
-        self,
-        text: str,
-        voice: VoiceModel,
-    ) -> None:
-        assert self.piper is not None
-        assert self.player is not None
+    def _speak_finished(self) -> None:
+        GLib.idle_add(
+            self._speak_finished_ui
+        )
 
-        try:
-            started = False
-
-            for chunk in self.piper.synthesize(
-                text,
-                voice.name,
-            ):
-                if self.shutting_down:
-                    return
-
-                if not started:
-                    self.player.start(
-                        sample_rate=chunk.sample_rate,
-                        sample_width=chunk.sample_width,
-                        channels=chunk.sample_channels,
-                    )
-
-                    started = True
-
-                self.player.write(
-                    chunk.audio_int16_bytes
-                )
-
-            if started:
-                self.player.finish()
-
-            GLib.idle_add(
-                self._synthesis_finished
-            )
-
-        except Exception as exc:
-            self.player.stop()
-
-            GLib.idle_add(
-                self._synthesis_failed,
-                str(exc),
-            )
-
-    def _synthesis_finished(
+    def _speak_finished_ui(
         self,
     ) -> bool:
         self.busy = False
 
+        if self.window is not None:
+            self.window.set_controls_busy(
+                False
+            )
+
         return GLib.SOURCE_REMOVE
 
-    def _synthesis_failed(
+    def _engine_error(
+        self,
+        error: str,
+    ) -> None:
+        GLib.idle_add(
+            self._engine_error_ui,
+            error,
+        )
+
+    def _engine_error_ui(
         self,
         error: str,
     ) -> bool:
         self.busy = False
+        self.loading = False
+
+        if self.window is not None:
+            self.window.set_controls_busy(
+                False
+            )
 
         print(
-            f"Synthesis error: {error}",
+            f"TTS engine error: {error}",
             flush=True,
         )
 
         return GLib.SOURCE_REMOVE
 
     # ------------------------------------------------------------------
-    # Error dialog
+    # Errors
     # ------------------------------------------------------------------
-
-    def _show_startup_error(
-        self,
-        error: str,
-    ) -> None:
-        if self.config.cuda:
-            self.show_error(
-                "CUDA is not available",
-                "CUDA is enabled in config.json, "
-                "but CUDA could not be initialized.\n\n"
-                'Set "cuda": false in config.json '
-                "to use CPU synthesis.\n\n"
-                f"Details:\n{error}",
-            )
-        else:
-            self.show_error(
-                "Could not start Rok TTS",
-                error,
-            )
 
     def show_error(
         self,

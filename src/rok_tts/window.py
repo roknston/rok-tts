@@ -15,11 +15,11 @@ from gi.repository import Gdk, Gtk
 from gi.repository import Gtk4LayerShell as LayerShell
 
 from .config import Config
-from .piper import VoiceModel
+from .engine import Engine, Voice
 
 
-POPUP_WIDTH = 650
-POPUP_HEIGHT = 120
+POPUP_WIDTH = 750
+POPUP_HEIGHT = 140
 BOTTOM_MARGIN = 30
 
 
@@ -28,33 +28,48 @@ class TTSWindow:
         self,
         application: Gtk.Application,
         config: Config,
-        voices: list[VoiceModel],
-        selected_voice: VoiceModel | None,
+        engines: list[Engine],
+        selected_engine: Engine | None,
+        voices: list[Voice],
+        selected_voice: Voice | None,
         on_quit: Callable[[], None],
         on_speak: Callable[
-            [str, VoiceModel],
+            [str, Voice],
             bool,
         ],
+        on_engine_changed: Callable[
+            [Engine],
+            None,
+        ],
         on_voice_changed: Callable[
-            [VoiceModel],
+            [Voice],
             None,
         ],
     ) -> None:
         self.application = application
         self.config = config
 
+        self.engines = engines
         self.voices = voices
+
+        self.current_engine = selected_engine
         self.current_voice = selected_voice
 
         self.on_quit = on_quit
         self.on_speak = on_speak
+        self.on_engine_changed = on_engine_changed
         self.on_voice_changed = on_voice_changed
 
         self.window: Gtk.ApplicationWindow | None = None
         self.text_view: Gtk.TextView | None = None
+
+        self.engine_dropdown: Gtk.DropDown | None = None
         self.voice_dropdown: Gtk.DropDown | None = None
+
         self.send_button: Gtk.Button | None = None
         self.close_button: Gtk.Button | None = None
+
+        self._updating_selection = False
 
         self.create()
 
@@ -73,7 +88,6 @@ class TTSWindow:
             POPUP_HEIGHT,
         )
 
-        # Wayland layer shell.
         LayerShell.init_for_window(
             self.window
         )
@@ -133,30 +147,67 @@ class TTSWindow:
             spacing=6,
         )
 
+        engine_label = Gtk.Label(
+            label="Engine"
+        )
+
+        self.engine_dropdown = (
+            Gtk.DropDown.new_from_strings(
+                [
+                    engine.name
+                    for engine in self.engines
+                ]
+            )
+        )
+
+        self.engine_dropdown.set_hexpand(True)
+
+        engine_index = 0
+
+        if self.current_engine is not None:
+            for index, engine in enumerate(
+                self.engines
+            ):
+                if engine.id == self.current_engine.id:
+                    engine_index = index
+                    break
+
+        self.engine_dropdown.set_selected(
+            engine_index
+        )
+
+        self.engine_dropdown.connect(
+            "notify::selected",
+            self._engine_changed,
+        )
+
         voice_label = Gtk.Label(
             label="Voice"
         )
 
         self.voice_dropdown = (
             Gtk.DropDown.new_from_strings(
-                [voice.name for voice in self.voices]
+                [
+                    voice.name
+                    for voice in self.voices
+                ]
             )
         )
 
         self.voice_dropdown.set_hexpand(True)
 
-        selected_index = 0
+        voice_index = 0
 
         if self.current_voice is not None:
             for index, voice in enumerate(
                 self.voices
             ):
-                if voice.name == self.current_voice.name:
-                    selected_index = index
+                if voice.id == self.current_voice.id:
+                    voice_index = index
                     break
 
         self.voice_dropdown.set_selected(
-            selected_index
+            voice_index
         )
 
         self.voice_dropdown.connect(
@@ -179,6 +230,8 @@ class TTSWindow:
             lambda _button: self.on_quit(),
         )
 
+        top.append(engine_label)
+        top.append(self.engine_dropdown)
         top.append(voice_label)
         top.append(self.voice_dropdown)
         top.append(self.close_button)
@@ -294,6 +347,31 @@ class TTSWindow:
             )
 
     # ------------------------------------------------------------------
+    # Engine selection
+    # ------------------------------------------------------------------
+
+    def _engine_changed(
+        self,
+        dropdown: Gtk.DropDown,
+        _param: object,
+    ) -> None:
+        if self._updating_selection:
+            return
+
+        index = dropdown.get_selected()
+
+        if index >= len(self.engines):
+            return
+
+        engine = self.engines[index]
+
+        self.current_engine = engine
+
+        self.on_engine_changed(
+            engine
+        )
+
+    # ------------------------------------------------------------------
     # Voice selection
     # ------------------------------------------------------------------
 
@@ -302,16 +380,61 @@ class TTSWindow:
         dropdown: Gtk.DropDown,
         _param: object,
     ) -> None:
+        if self._updating_selection:
+            return
+
         index = dropdown.get_selected()
 
         if index >= len(self.voices):
             return
 
-        self.current_voice = self.voices[index]
+        voice = self.voices[index]
+
+        self.current_voice = voice
 
         self.on_voice_changed(
-            self.current_voice
+            voice
         )
+
+    def set_voices(
+        self,
+        voices: list[Voice],
+        selected_voice: Voice | None,
+    ) -> None:
+        self.voices = voices
+        self.current_voice = selected_voice
+
+        if self.voice_dropdown is None:
+            return
+
+        self._updating_selection = True
+
+        try:
+            self.voice_dropdown.set_model(
+                Gtk.StringList.new(
+                    [
+                        voice.name
+                        for voice in voices
+                    ]
+                )
+            )
+
+            selected_index = 0
+
+            if selected_voice is not None:
+                for index, voice in enumerate(
+                    voices
+                ):
+                    if voice.id == selected_voice.id:
+                        selected_index = index
+                        break
+
+            self.voice_dropdown.set_selected(
+                selected_index
+            )
+
+        finally:
+            self._updating_selection = False
 
     # ------------------------------------------------------------------
     # Submit
@@ -329,7 +452,6 @@ class TTSWindow:
             False,
         ).strip()
 
-        # Empty Enter.
         if not text:
             if self.config.hide_on_enter:
                 self.hide()
@@ -339,7 +461,6 @@ class TTSWindow:
         if self.current_voice is None:
             return
 
-        # Let app.py decide whether the voice is actually ready.
         accepted = self.on_speak(
             text,
             self.current_voice,
@@ -379,6 +500,29 @@ class TTSWindow:
             return True
 
         return False
+
+    # ------------------------------------------------------------------
+    # Controls
+    # ------------------------------------------------------------------
+
+    def set_controls_busy(
+        self,
+        busy: bool,
+    ) -> None:
+        if self.engine_dropdown is not None:
+            self.engine_dropdown.set_sensitive(
+                not busy
+            )
+
+        if self.voice_dropdown is not None:
+            self.voice_dropdown.set_sensitive(
+                not busy
+            )
+
+        if self.send_button is not None:
+            self.send_button.set_sensitive(
+                not busy
+            )
 
     # ------------------------------------------------------------------
     # Visibility
