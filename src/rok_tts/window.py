@@ -121,7 +121,7 @@ class TTSWindow:
 
         LayerShell.set_keyboard_mode(
             self.window,
-            LayerShell.KeyboardMode.ON_DEMAND,
+            LayerShell.KeyboardMode.NONE,
         )
 
         self.window.set_decorated(False)
@@ -542,6 +542,11 @@ class TTSWindow:
         if self.text_view is not None:
             self.text_view.get_buffer().set_text("")
 
+        LayerShell.set_keyboard_mode(
+            self.window,
+            LayerShell.KeyboardMode.EXCLUSIVE,
+        )
+
         self.window.set_visible(True)
         self.window.present()
 
@@ -551,6 +556,11 @@ class TTSWindow:
     def hide(self) -> None:
         if self.window is None:
             return
+
+        LayerShell.set_keyboard_mode(
+            self.window,
+            LayerShell.KeyboardMode.NONE,
+        )
 
         self.window.set_visible(False)
 
